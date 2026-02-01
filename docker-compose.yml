@@ -1,0 +1,24 @@
+services:
+  server:
+    build: ./server
+    ports:
+      - "4000:4000"
+    env_file:
+      - ./server/.env
+    networks:
+      - kpuppy-network
+
+  client:
+    build: ./client
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_GRAPHQL_URL=http://localhost:4000/graphql
+    networks:
+      - kpuppy-network
+    depends_on:
+      - server
+
+networks:
+  kpuppy-network:
+    driver: bridge
