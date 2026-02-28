@@ -33,6 +33,7 @@ const typeDefs = (0, apollo_server_express_1.gql) `
     timeSlots(locationId: ID): [TimeSlot!]!
     transactions: [Transaction!]!
     auditLogs: [AuditLog!]!
+    analytics: Analytics!
   }
 
   type Mutation {
@@ -167,6 +168,168 @@ const typeDefs = (0, apollo_server_express_1.gql) `
     module: String!
     details: String
     createdAt: String
+  }
+
+  type RevenuePoint {
+    date: String!
+    amount: Float!
+  }
+
+  type HubStat {
+    name: String!
+    value: Float!
+  }
+
+  type PeakTime {
+    time: String!
+    orders: Int!
+  }
+
+  type Analytics {
+    revenueTrend: [RevenuePoint!]!
+    hubDistribution: [HubStat!]!
+    peakTimes: [PeakTime!]!
+  }
+
+  """
+  Media item (photo or video) attached to a crop listing
+  """
+  type CropMedia {
+    url: String!
+    type: String! # IMAGE | VIDEO
+    thumbnailUrl: String
+  }
+
+  """
+  Location details for a crop. Visible only to Admins at the API level.
+  """
+  type CropLocation {
+    addressLine: String
+    village: String
+    taluk: String
+    district: String
+    state: String
+    pincode: String
+    lat: Float
+    lng: Float
+  }
+
+  """
+  Farmer crop listing with local rate and media.
+  """
+  type Crop {
+    id: ID!
+    cropName: String!
+    category: String!
+    quantity: Float!
+    unit: String!
+    media: [CropMedia!]!
+    status: String!
+    createdAt: String
+    updatedAt: String
+
+    # Admin-only
+    localRate: Float
+    location: CropLocation
+    farmer: User
+  }
+
+  """
+  Professional buyer offer/bid on a crop.
+  """
+  type BuyerOffer {
+    id: ID!
+    crop: Crop!
+    offeredRate: Float!
+    requestedQuantity: Float!
+    status: String!
+    createdAt: String
+    updatedAt: String
+  }
+
+  """
+  Marketplace order connecting one farmer and one buyer.
+  """
+  type AgriOrder {
+    id: ID!
+    crop: Crop!
+    quantity: Float!
+    farmerRateFinal: Float!
+    buyerRateFinal: Float!
+    status: String!
+    deliveryInstructions: String
+    advanceAmount: Float!
+    advancePaid: Boolean!
+    createdAt: String
+    updatedAt: String
+  }
+
+  extend type Query {
+    myCrops: [Crop!]!
+    adminCrops(status: String): [Crop!]!
+    publicCrops: [Crop!]!
+    crop(id: ID!): Crop
+
+    myBuyerOffers: [BuyerOffer!]!
+    adminOffers(cropId: ID!): [BuyerOffer!]!
+
+    myFarmerOrders: [AgriOrder!]!
+    myBuyerOrders: [AgriOrder!]!
+    adminAgriOrders(status: String): [AgriOrder!]!
+  }
+
+  extend type Mutation {
+    # Auth / Role helpers
+    grantAdminAccess(userId: ID!): User!
+
+    # Farmer flows
+    createCrop(
+      cropName: String!
+      category: String!
+      quantity: Float!
+      unit: String
+      localRate: Float!
+      media: [String!]!
+      mediaTypes: [String!]!
+      addressLine: String
+      village: String
+      taluk: String
+      district: String
+      state: String
+      pincode: String
+      lat: Float
+      lng: Float
+    ): Crop!
+
+    updateCropLocalRate(cropId: ID!, localRate: Float!): Crop!
+
+    # Buyer flows
+    createBuyerOffer(
+      cropId: ID!
+      offeredRate: Float!
+      requestedQuantity: Float!
+    ): BuyerOffer!
+
+    # Admin flows
+    reviewCrop(
+      cropId: ID!
+      approve: Boolean!
+      adminNotes: String
+    ): Crop!
+
+    createAgriOrderFromOffer(
+      offerId: ID!
+      quantity: Float!
+      farmerRateFinal: Float!
+      buyerRateFinal: Float!
+      advanceAmount: Float!
+      deliveryInstructions: String
+    ): AgriOrder!
+
+    markAgriOrderAdvancePaid(
+      orderId: ID!
+      paymentReference: String
+    ): AgriOrder!
   }
 `;
 exports.default = typeDefs;

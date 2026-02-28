@@ -5,10 +5,12 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = __importDefault(require("express"));
 const apollo_server_express_1 = require("apollo-server-express");
+const mongoose_1 = __importDefault(require("mongoose"));
 const cors_1 = __importDefault(require("cors"));
 const dotenv_1 = __importDefault(require("dotenv"));
+const path_1 = __importDefault(require("path"));
 const db_1 = __importDefault(require("./config/db"));
-dotenv_1.default.config();
+dotenv_1.default.config({ path: path_1.default.resolve(__dirname, '../.env') });
 // Connect to Database
 (0, db_1.default)();
 const typeDefs_1 = __importDefault(require("./graphql/typeDefs"));
@@ -32,6 +34,10 @@ const startServer = async () => {
         typeDefs: typeDefs_1.default,
         resolvers: resolvers_1.default,
         context: ({ req }) => {
+            // Check database connection
+            if (mongoose_1.default.connection.readyState !== 1) {
+                throw new Error('Database is still connecting or disconnected. Please try again in a moment.');
+            }
             const token = req.headers.authorization || '';
             // Remove 'Bearer ' if present
             const tokenValue = token.replace('Bearer ', '');

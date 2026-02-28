@@ -11,11 +11,26 @@ const Order_1 = __importDefault(require("../models/Order"));
 const TimeSlot_1 = __importDefault(require("../models/TimeSlot"));
 const Transaction_1 = __importDefault(require("../models/Transaction"));
 const AuditLog_1 = __importDefault(require("../models/AuditLog"));
+const Crop_1 = __importDefault(require("../models/Crop"));
+const BuyerOffer_1 = __importDefault(require("../models/BuyerOffer"));
+const AgriOrder_1 = __importDefault(require("../models/AgriOrder"));
 const apollo_server_express_1 = require("apollo-server-express");
 const dotenv_1 = __importDefault(require("dotenv"));
 const notificationService_1 = require("../services/notificationService");
 dotenv_1.default.config();
 const PRICE_PER_CHAPATHI = 10;
+const INITIAL_ADMIN_MOBILE_NUMBERS = ['9701060846', '9481230859'];
+const requireAuth = (context) => {
+    if (!context.user) {
+        throw new apollo_server_express_1.AuthenticationError('Not authenticated');
+    }
+};
+const requireRole = (context, roles) => {
+    requireAuth(context);
+    if (!roles.includes(context.user.role)) {
+        throw new apollo_server_express_1.ForbiddenError('Not authorized');
+    }
+};
 const resolvers = {
     Query: {
         hello: () => 'Hello K Puppy Chapathi App!',
@@ -102,7 +117,106 @@ const resolvers = {
         auditLogs: async (_, __, context) => {
             // Super Admin only
             return await AuditLog_1.default.find().populate('adminId').sort({ createdAt: -1 });
-        }
+        },
+        analytics: async (_, __, context) => {
+            if (!context.user || !['SUPER_ADMIN', 'FINANCE_ADMIN', 'OPERATIONS_ADMIN'].includes(context.user.role)) {
+                throw new apollo_server_express_1.ForbiddenError('Not authorized to view analytics');
+            }
+            // 1. Revenue Trend (Last 30 days)
+            const thirtyDaysAgo = new Date();
+            thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+            const revenueTrend = await Transaction_1.default.aggregate([
+                { $match: { paymentStatus: 'SUCCESS', createdAt: { $gte: thirtyDaysAgo } } },
+                {
+                    $group: {
+                        _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+                        amount: { $sum: "$amount" }
+                    }
+                },
+                { $sort: { "_id": 1 } },
+                { $project: { date: "$_id", amount: 1, _id: 0 } }
+            ]);
+            // 2. Hub Distribution (Revenue per Hub)
+            const hubDistribution = await Order_1.default.aggregate([
+                {
+                    $group: {
+                        _id: "$locationId",
+                        value: { $sum: "$totalAmount" }
+                    }
+                },
+                {
+                    $lookup: {
+                        from: "locations",
+                        localField: "_id",
+                        foreignField: "_id",
+                        as: "location"
+                    }
+                },
+                { $unwind: "$location" },
+                { $project: { name: "$location.name", value: 1, _id: 0 } }
+            ]);
+            // 3. Peak Times (Orders per time slot)
+            const peakTimes = await Order_1.default.aggregate([
+                {
+                    $group: {
+                        _id: "$timeSlot",
+                        orders: { $sum: 1 }
+                    }
+                },
+                { $sort: { orders: -1 } },
+                { $project: { time: "$_id", orders: 1, _id: 0 } }
+            ]);
+            return {
+                revenueTrend,
+                hubDistribution,
+                peakTimes
+            };
+        },
+        // Marketplace queries
+        myCrops: async (_, __, context) => {
+            requireRole(context, ['FARMER']);
+            return await Crop_1.default.find({ farmerId: context.user.id }).sort({ createdAt: -1 });
+        },
+        adminCrops: async (_, { status }, context) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+            const filter = {};
+            if (status)
+                filter.status = status;
+            return await Crop_1.default.find(filter).populate('farmerId').sort({ createdAt: -1 });
+        },
+        publicCrops: async () => {
+            // Buyers see only approved crops without farmer/location/localRate in field resolvers
+            return await Crop_1.default.find({ status: 'APPROVED' }).sort({ createdAt: -1 });
+        },
+        crop: async (_, { id }, context) => {
+            const crop = await Crop_1.default.findById(id).populate('farmerId');
+            if (!crop)
+                return null;
+            return crop;
+        },
+        myBuyerOffers: async (_, __, context) => {
+            requireRole(context, ['BUYER']);
+            return await BuyerOffer_1.default.find({ buyerId: context.user.id }).populate('cropId').sort({ createdAt: -1 });
+        },
+        adminOffers: async (_, { cropId }, context) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+            return await BuyerOffer_1.default.find({ cropId }).populate('cropId').populate('buyerId').sort({ createdAt: -1 });
+        },
+        myFarmerOrders: async (_, __, context) => {
+            requireRole(context, ['FARMER']);
+            return await AgriOrder_1.default.find({ farmerId: context.user.id }).populate('cropId').sort({ createdAt: -1 });
+        },
+        myBuyerOrders: async (_, __, context) => {
+            requireRole(context, ['BUYER']);
+            return await AgriOrder_1.default.find({ buyerId: context.user.id }).populate('cropId').sort({ createdAt: -1 });
+        },
+        adminAgriOrders: async (_, { status }, context) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+            const filter = {};
+            if (status)
+                filter.status = status;
+            return await AgriOrder_1.default.find(filter).populate('cropId').populate('farmerId').populate('buyerId').sort({ createdAt: -1 });
+        },
     },
     Mutation: {
         register: async (_, { fullName, mobileNumber, email, password, role }) => {
@@ -116,12 +230,23 @@ const resolvers = {
             if (existingUser)
                 throw new apollo_server_express_1.UserInputError('User already exists');
             const hashedPassword = await bcryptjs_1.default.hash(password, 12);
+            // Determine base role (only FARMER or BUYER allowed on open registration)
+            let baseRole = 'FARMER';
+            if (role === 'BUYER') {
+                baseRole = 'BUYER';
+            }
+            // Bootstrap: if there is no admin yet and mobile matches initial admin list, make this user ADMIN
+            const hasAnyAdmin = await User_1.default.exists({ role: 'ADMIN' });
+            let finalRole = baseRole;
+            if (!hasAnyAdmin && INITIAL_ADMIN_MOBILE_NUMBERS.includes(mobileNumber)) {
+                finalRole = 'ADMIN';
+            }
             const user = new User_1.default({
                 fullName,
                 mobileNumber,
                 email: normalizedEmail || undefined,
                 password: hashedPassword,
-                role: role || 'CUSTOMER'
+                role: finalRole
             });
             await user.save();
             const token = jsonwebtoken_1.default.sign({ id: user.id, role: user.role }, process.env.JWT_SECRET || 'secret', { expiresIn: '7d' });
@@ -129,9 +254,10 @@ const resolvers = {
         },
         login: async (_, { mobileNumber, email, password }) => {
             const normalizedEmail = (email === null || email === void 0 ? void 0 : email.trim()) === '' ? null : email === null || email === void 0 ? void 0 : email.toLowerCase();
+            const searchMobile = (mobileNumber === null || mobileNumber === void 0 ? void 0 : mobileNumber.trim()) || 'NEVER_MATCH';
             const user = await User_1.default.findOne({
                 $or: [
-                    { mobileNumber: mobileNumber || 'NEVER_MATCH' },
+                    { mobileNumber: searchMobile },
                     ...(normalizedEmail ? [{ email: normalizedEmail }] : [])
                 ]
             });
@@ -253,6 +379,138 @@ const resolvers = {
             }
             return user;
         },
+        // Role / admin control
+        grantAdminAccess: async (_, { userId }, context) => {
+            requireAuth(context);
+            const actingUser = await User_1.default.findById(context.user.id);
+            if (!actingUser)
+                throw new apollo_server_express_1.AuthenticationError('Acting user not found');
+            // Only existing admins with initial admin mobile numbers can grant access
+            if (actingUser.role !== 'ADMIN' || !INITIAL_ADMIN_MOBILE_NUMBERS.includes(actingUser.mobileNumber)) {
+                throw new apollo_server_express_1.ForbiddenError('Only initial admins can grant admin access');
+            }
+            const userToPromote = await User_1.default.findById(userId);
+            if (!userToPromote)
+                throw new apollo_server_express_1.UserInputError('User not found');
+            userToPromote.role = 'ADMIN';
+            await userToPromote.save();
+            return userToPromote;
+        },
+        // Farmer flows
+        createCrop: async (_, args, context) => {
+            requireRole(context, ['FARMER']);
+            const { cropName, category, quantity, unit, localRate, media, mediaTypes, addressLine, village, taluk, district, state, pincode, lat, lng, } = args;
+            if (!Array.isArray(media) || media.length === 0) {
+                throw new apollo_server_express_1.UserInputError('At least one media URL is required');
+            }
+            if (!Array.isArray(mediaTypes) || mediaTypes.length !== media.length) {
+                throw new apollo_server_express_1.UserInputError('mediaTypes length must match media length');
+            }
+            const mediaDocs = media.map((url, index) => ({
+                url,
+                type: mediaTypes[index] || 'IMAGE',
+            }));
+            const crop = new Crop_1.default({
+                farmerId: context.user.id,
+                cropName,
+                category,
+                quantity,
+                unit: unit || 'KG',
+                localRate,
+                media: mediaDocs,
+                location: {
+                    addressLine,
+                    village,
+                    taluk,
+                    district,
+                    state,
+                    pincode,
+                    lat,
+                    lng,
+                },
+            });
+            await crop.save();
+            return crop;
+        },
+        updateCropLocalRate: async (_, { cropId, localRate }, context) => {
+            requireRole(context, ['FARMER']);
+            const crop = await Crop_1.default.findOne({ _id: cropId, farmerId: context.user.id });
+            if (!crop)
+                throw new apollo_server_express_1.UserInputError('Crop not found');
+            crop.localRate = localRate;
+            await crop.save();
+            return crop;
+        },
+        // Buyer flows
+        createBuyerOffer: async (_, { cropId, offeredRate, requestedQuantity }, context) => {
+            requireRole(context, ['BUYER']);
+            const crop = await Crop_1.default.findById(cropId);
+            if (!crop || crop.status !== 'APPROVED') {
+                throw new apollo_server_express_1.UserInputError('Crop not available for offers');
+            }
+            const offer = new BuyerOffer_1.default({
+                cropId,
+                buyerId: context.user.id,
+                offeredRate,
+                requestedQuantity,
+            });
+            await offer.save();
+            return await BuyerOffer_1.default.findById(offer.id).populate('cropId');
+        },
+        // Admin flows
+        reviewCrop: async (_, { cropId, approve, adminNotes }, context) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+            const crop = await Crop_1.default.findById(cropId);
+            if (!crop)
+                throw new apollo_server_express_1.UserInputError('Crop not found');
+            crop.status = approve ? 'APPROVED' : 'REJECTED';
+            if (adminNotes)
+                crop.adminNotes = adminNotes;
+            await crop.save();
+            return crop;
+        },
+        createAgriOrderFromOffer: async (_, { offerId, quantity, farmerRateFinal, buyerRateFinal, advanceAmount, deliveryInstructions }, context) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+            const offer = await BuyerOffer_1.default.findById(offerId).populate('cropId').populate('buyerId');
+            if (!offer)
+                throw new apollo_server_express_1.UserInputError('Offer not found');
+            if (offer.status !== 'PENDING')
+                throw new apollo_server_express_1.UserInputError('Offer is not pending');
+            const crop = offer.cropId;
+            if (!crop)
+                throw new apollo_server_express_1.UserInputError('Crop not found for offer');
+            // Create agri order
+            const agriOrder = new AgriOrder_1.default({
+                cropId: crop.id,
+                farmerId: crop.farmerId,
+                buyerId: offer.buyerId,
+                acceptedOfferId: offer.id,
+                quantity,
+                farmerRateFinal,
+                buyerRateFinal,
+                advanceAmount,
+                deliveryInstructions,
+                status: 'WAITING_BUYER_ADVANCE',
+            });
+            await agriOrder.save();
+            // Mark this offer accepted and all other offers for the crop as rejected
+            offer.status = 'ACCEPTED';
+            await offer.save();
+            await BuyerOffer_1.default.updateMany({ cropId: crop.id, _id: { $ne: offer.id }, status: 'PENDING' }, { $set: { status: 'REJECTED' } });
+            return await AgriOrder_1.default.findById(agriOrder.id).populate('cropId').populate('farmerId').populate('buyerId');
+        },
+        markAgriOrderAdvancePaid: async (_, { orderId, paymentReference }, context) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+            const order = await AgriOrder_1.default.findById(orderId).populate('cropId').populate('farmerId').populate('buyerId');
+            if (!order)
+                throw new apollo_server_express_1.UserInputError('Order not found');
+            order.advancePaid = true;
+            order.advancePaymentReference = paymentReference;
+            order.status = 'ADVANCE_PAID';
+            await order.save();
+            // NOTE: At this point, admin can separately notify farmer via existing notification service if needed.
+            return order;
+        },
     },
     Order: {
         user: (parent) => parent.userId,
@@ -267,6 +525,33 @@ const resolvers = {
     },
     AuditLog: {
         admin: (parent) => parent.adminId,
+    },
+    Crop: {
+        farmer: (parent, _, context) => {
+            // Only admins can see farmer details
+            if (!context.user || !['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN'].includes(context.user.role)) {
+                return null;
+            }
+            return parent.farmerId;
+        },
+        localRate: (parent, _, context) => {
+            if (!context.user || !['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN'].includes(context.user.role)) {
+                return null;
+            }
+            return parent.localRate;
+        },
+        location: (parent, _, context) => {
+            if (!context.user || !['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN'].includes(context.user.role)) {
+                return null;
+            }
+            return parent.location;
+        },
+    },
+    BuyerOffer: {
+        crop: (parent) => parent.cropId,
+    },
+    AgriOrder: {
+        crop: (parent) => parent.cropId,
     }
 };
 exports.default = resolvers;
