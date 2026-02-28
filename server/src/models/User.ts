@@ -21,7 +21,16 @@ const userSchema = new mongoose.Schema({
     },
     role: {
         type: String,
-        enum: ['CUSTOMER', 'SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'DELIVERY_PARTNER'],
+        enum: [
+            'CUSTOMER',
+            'SUPER_ADMIN',
+            'OPERATIONS_ADMIN',
+            'FINANCE_ADMIN',
+            'DELIVERY_PARTNER',
+            'ADMIN',
+            'FARMER',
+            'BUYER',
+        ],
         default: 'CUSTOMER',
     },
     defaultLocationId: {

@@ -6,6 +6,9 @@ import Order from '../models/Order';
 import TimeSlot from '../models/TimeSlot';
 import Transaction from '../models/Transaction';
 import AuditLog from '../models/AuditLog';
+import Crop from '../models/Crop';
+import BuyerOffer from '../models/BuyerOffer';
+import AgriOrder from '../models/AgriOrder';
 import { AuthenticationError, UserInputError, ForbiddenError } from 'apollo-server-express';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
@@ -14,6 +17,21 @@ import { notifyOrderReady } from '../services/notificationService';
 dotenv.config();
 
 const PRICE_PER_CHAPATHI = 10;
+
+const INITIAL_ADMIN_MOBILE_NUMBERS = ['9701060846', '9481230859'];
+
+const requireAuth = (context: any) => {
+    if (!context.user) {
+        throw new AuthenticationError('Not authenticated');
+    }
+};
+
+const requireRole = (context: any, roles: string[]) => {
+    requireAuth(context);
+    if (!roles.includes(context.user.role)) {
+        throw new ForbiddenError('Not authorized');
+    }
+};
 
 const resolvers = {
     Query: {
@@ -161,7 +179,49 @@ const resolvers = {
                 hubDistribution,
                 peakTimes
             };
-        }
+        },
+        // Marketplace queries
+        myCrops: async (_: any, __: any, context: any) => {
+            requireRole(context, ['FARMER']);
+            return await Crop.find({ farmerId: context.user.id }).sort({ createdAt: -1 });
+        },
+        adminCrops: async (_: any, { status }: any, context: any) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+            const filter: any = {};
+            if (status) filter.status = status;
+            return await Crop.find(filter).populate('farmerId').sort({ createdAt: -1 });
+        },
+        publicCrops: async () => {
+            // Buyers see only approved crops without farmer/location/localRate in field resolvers
+            return await Crop.find({ status: 'APPROVED' }).sort({ createdAt: -1 });
+        },
+        crop: async (_: any, { id }: any, context: any) => {
+            const crop = await Crop.findById(id).populate('farmerId');
+            if (!crop) return null;
+            return crop;
+        },
+        myBuyerOffers: async (_: any, __: any, context: any) => {
+            requireRole(context, ['BUYER']);
+            return await BuyerOffer.find({ buyerId: context.user.id }).populate('cropId').sort({ createdAt: -1 });
+        },
+        adminOffers: async (_: any, { cropId }: any, context: any) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+            return await BuyerOffer.find({ cropId }).populate('cropId').populate('buyerId').sort({ createdAt: -1 });
+        },
+        myFarmerOrders: async (_: any, __: any, context: any) => {
+            requireRole(context, ['FARMER']);
+            return await AgriOrder.find({ farmerId: context.user.id }).populate('cropId').sort({ createdAt: -1 });
+        },
+        myBuyerOrders: async (_: any, __: any, context: any) => {
+            requireRole(context, ['BUYER']);
+            return await AgriOrder.find({ buyerId: context.user.id }).populate('cropId').sort({ createdAt: -1 });
+        },
+        adminAgriOrders: async (_: any, { status }: any, context: any) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+            const filter: any = {};
+            if (status) filter.status = status;
+            return await AgriOrder.find(filter).populate('cropId').populate('farmerId').populate('buyerId').sort({ createdAt: -1 });
+        },
     },
     Mutation: {
         register: async (_: any, { fullName, mobileNumber, email, password, role }: any) => {
@@ -175,12 +235,26 @@ const resolvers = {
             if (existingUser) throw new UserInputError('User already exists');
 
             const hashedPassword = await bcrypt.hash(password, 12);
+
+            // Determine base role (only FARMER or BUYER allowed on open registration)
+            let baseRole: string = 'FARMER';
+            if (role === 'BUYER') {
+                baseRole = 'BUYER';
+            }
+
+            // Bootstrap: if there is no admin yet and mobile matches initial admin list, make this user ADMIN
+            const hasAnyAdmin = await User.exists({ role: 'ADMIN' });
+            let finalRole = baseRole;
+            if (!hasAnyAdmin && INITIAL_ADMIN_MOBILE_NUMBERS.includes(mobileNumber)) {
+                finalRole = 'ADMIN';
+            }
+
             const user = new User({
                 fullName,
                 mobileNumber,
                 email: normalizedEmail || undefined,
                 password: hashedPassword,
-                role: role || 'CUSTOMER'
+                role: finalRole
             });
             await user.save();
 
@@ -315,6 +389,175 @@ const resolvers = {
             }
             return user;
         },
+        // Role / admin control
+        grantAdminAccess: async (_: any, { userId }: any, context: any) => {
+            requireAuth(context);
+            const actingUser = await User.findById(context.user.id);
+            if (!actingUser) throw new AuthenticationError('Acting user not found');
+
+            // Only existing admins with initial admin mobile numbers can grant access
+            if (actingUser.role !== 'ADMIN' || !INITIAL_ADMIN_MOBILE_NUMBERS.includes(actingUser.mobileNumber)) {
+                throw new ForbiddenError('Only initial admins can grant admin access');
+            }
+
+            const userToPromote = await User.findById(userId);
+            if (!userToPromote) throw new UserInputError('User not found');
+
+            userToPromote.role = 'ADMIN';
+            await userToPromote.save();
+            return userToPromote;
+        },
+        // Farmer flows
+        createCrop: async (_: any, args: any, context: any) => {
+            requireRole(context, ['FARMER']);
+
+            const {
+                cropName,
+                category,
+                quantity,
+                unit,
+                localRate,
+                media,
+                mediaTypes,
+                addressLine,
+                village,
+                taluk,
+                district,
+                state,
+                pincode,
+                lat,
+                lng,
+            } = args;
+
+            if (!Array.isArray(media) || media.length === 0) {
+                throw new UserInputError('At least one media URL is required');
+            }
+            if (!Array.isArray(mediaTypes) || mediaTypes.length !== media.length) {
+                throw new UserInputError('mediaTypes length must match media length');
+            }
+
+            const mediaDocs = media.map((url: string, index: number) => ({
+                url,
+                type: mediaTypes[index] || 'IMAGE',
+            }));
+
+            const crop = new Crop({
+                farmerId: context.user.id,
+                cropName,
+                category,
+                quantity,
+                unit: unit || 'KG',
+                localRate,
+                media: mediaDocs,
+                location: {
+                    addressLine,
+                    village,
+                    taluk,
+                    district,
+                    state,
+                    pincode,
+                    lat,
+                    lng,
+                },
+            });
+
+            await crop.save();
+            return crop;
+        },
+        updateCropLocalRate: async (_: any, { cropId, localRate }: any, context: any) => {
+            requireRole(context, ['FARMER']);
+            const crop = await Crop.findOne({ _id: cropId, farmerId: context.user.id });
+            if (!crop) throw new UserInputError('Crop not found');
+
+            crop.localRate = localRate;
+            await crop.save();
+            return crop;
+        },
+        // Buyer flows
+        createBuyerOffer: async (_: any, { cropId, offeredRate, requestedQuantity }: any, context: any) => {
+            requireRole(context, ['BUYER']);
+
+            const crop = await Crop.findById(cropId);
+            if (!crop || crop.status !== 'APPROVED') {
+                throw new UserInputError('Crop not available for offers');
+            }
+
+            const offer = new BuyerOffer({
+                cropId,
+                buyerId: context.user.id,
+                offeredRate,
+                requestedQuantity,
+            });
+
+            await offer.save();
+            return await BuyerOffer.findById(offer.id).populate('cropId');
+        },
+        // Admin flows
+        reviewCrop: async (_: any, { cropId, approve, adminNotes }: any, context: any) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+
+            const crop = await Crop.findById(cropId);
+            if (!crop) throw new UserInputError('Crop not found');
+
+            crop.status = approve ? 'APPROVED' : 'REJECTED';
+            if (adminNotes) crop.adminNotes = adminNotes;
+
+            await crop.save();
+            return crop;
+        },
+        createAgriOrderFromOffer: async (_: any, { offerId, quantity, farmerRateFinal, buyerRateFinal, advanceAmount, deliveryInstructions }: any, context: any) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+
+            const offer = await BuyerOffer.findById(offerId).populate('cropId').populate('buyerId');
+            if (!offer) throw new UserInputError('Offer not found');
+            if (offer.status !== 'PENDING') throw new UserInputError('Offer is not pending');
+
+            const crop: any = offer.cropId;
+            if (!crop) throw new UserInputError('Crop not found for offer');
+
+            // Create agri order
+            const agriOrder = new AgriOrder({
+                cropId: crop.id,
+                farmerId: crop.farmerId,
+                buyerId: offer.buyerId,
+                acceptedOfferId: offer.id,
+                quantity,
+                farmerRateFinal,
+                buyerRateFinal,
+                advanceAmount,
+                deliveryInstructions,
+                status: 'WAITING_BUYER_ADVANCE',
+            });
+
+            await agriOrder.save();
+
+            // Mark this offer accepted and all other offers for the crop as rejected
+            offer.status = 'ACCEPTED';
+            await offer.save();
+
+            await BuyerOffer.updateMany(
+                { cropId: crop.id, _id: { $ne: offer.id }, status: 'PENDING' },
+                { $set: { status: 'REJECTED' } }
+            );
+
+            return await AgriOrder.findById(agriOrder.id).populate('cropId').populate('farmerId').populate('buyerId');
+        },
+        markAgriOrderAdvancePaid: async (_: any, { orderId, paymentReference }: any, context: any) => {
+            requireRole(context, ['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN']);
+
+            const order = await AgriOrder.findById(orderId).populate('cropId').populate('farmerId').populate('buyerId');
+            if (!order) throw new UserInputError('Order not found');
+
+            order.advancePaid = true;
+            order.advancePaymentReference = paymentReference;
+            order.status = 'ADVANCE_PAID';
+
+            await order.save();
+
+            // NOTE: At this point, admin can separately notify farmer via existing notification service if needed.
+
+            return order;
+        },
     },
     Order: {
         user: (parent: any) => parent.userId,
@@ -329,6 +572,33 @@ const resolvers = {
     },
     AuditLog: {
         admin: (parent: any) => parent.adminId,
+    },
+    Crop: {
+        farmer: (parent: any, _: any, context: any) => {
+            // Only admins can see farmer details
+            if (!context.user || !['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN'].includes(context.user.role)) {
+                return null;
+            }
+            return parent.farmerId;
+        },
+        localRate: (parent: any, _: any, context: any) => {
+            if (!context.user || !['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN'].includes(context.user.role)) {
+                return null;
+            }
+            return parent.localRate;
+        },
+        location: (parent: any, _: any, context: any) => {
+            if (!context.user || !['ADMIN', 'SUPER_ADMIN', 'OPERATIONS_ADMIN'].includes(context.user.role)) {
+                return null;
+            }
+            return parent.location;
+        },
+    },
+    BuyerOffer: {
+        crop: (parent: any) => parent.cropId,
+    },
+    AgriOrder: {
+        crop: (parent: any) => parent.cropId,
     }
 };
 
